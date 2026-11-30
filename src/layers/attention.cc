@@ -1,14 +1,23 @@
 #include "ctranslate2/layers/attention.h"
+#include "layers/attention_utils.h"
 #include "ctranslate2/ops/split.h"
+#include "ctranslate2/ops/fused_attention.h"
+#include "ctranslate2/ops/rms_norm.h"
 #include "ctranslate2/utils.h"
 
 
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <cstdint>
+#include <stdexcept>
 
 #include "dispatch.h"
 #include "cpu/parallel.h"
+
+#ifdef CT2_WITH_CUDA
+#  include "cuda/utils.h"
+#endif
 
 namespace ctranslate2 {
   namespace layers {
@@ -170,32 +179,91 @@ namespace ctranslate2 {
       if (beam_size == 1)
         attention = std::move(weights);
       else {
+        if (attention.dtype() != weights.dtype())
+          attention = StorageView(weights.dtype(), weights.device());
         transpose_op(weights, attention);
         attention.reshape({-1, weights.dim(1), 1, weights.dim(-1)});
       }
     }
 
-    static void dot_product_attention(const StorageView& queries,
-                                      const StorageView& keys,
-                                      const StorageView& values,
-                                      const StorageView* values_lengths,
-                                      const StorageView* relative_position_keys,
-                                      const StorageView* relative_asymmetric_position_keys,
-                                      const StorageView* relative_position_values,
-                                      const StorageView* relative_attention_bias,
-                                      dim_t relative_left_max_position,
-                                      dim_t relative_right_max_position,
-                                      dim_t maximum_relative_position,
-                                      StorageView& output,
-                                      StorageView* attention = nullptr,
-                                      bool return_normalized_attention = true,
-                                      float queries_scale = 1,
-                                      bool is_decoder = false,
-                                      bool with_cache = false,
-                                      dim_t beam_size = 1,
-                                      Alibi* alibi = nullptr,
-                                      StorageView* position_bias = nullptr) {
+    static const StorageView& as_dtype(const StorageView& input,
+                                       DataType dtype,
+                                       StorageView& converted) {
+      if (input.dtype() == dtype)
+        return input;
+      converted = input.to(dtype);
+      return converted;
+    }
+
+    void dot_product_attention(const StorageView& queries,
+                               const StorageView& keys,
+                               const StorageView& values,
+                               const StorageView* values_lengths,
+                               const StorageView* relative_position_keys,
+                               const StorageView* relative_asymmetric_position_keys,
+                               const StorageView* relative_position_values,
+                               const StorageView* relative_attention_bias,
+                               dim_t relative_left_max_position,
+                               dim_t relative_right_max_position,
+                               dim_t maximum_relative_position,
+                               StorageView& output,
+                               StorageView* attention,
+                               bool return_normalized_attention,
+                               float queries_scale,
+                               bool is_decoder,
+                               bool with_cache,
+                               dim_t beam_size,
+                               Alibi* alibi,
+                               StorageView* position_bias,
+                               bool interleaved_queries) {
       PROFILE("dot_product_attention");
+
+      if (!relative_position_keys
+          && !relative_asymmetric_position_keys
+          && !relative_position_values
+          && !relative_attention_bias
+          && !alibi
+          && !attention
+          && ops::FusedAttention()(queries,
+                                   keys,
+                                   values,
+                                   values_lengths,
+                                   queries_scale,
+                                   interleaved_queries,
+                                   output))
+        return;
+
+      // The interleaved layout is only selected for the fused MPS path. Keep a
+      // correct generic fallback if a future model shape falls outside the
+      // specialized kernel's limits.
+      if (interleaved_queries) {
+        StorageView standard_queries(queries.dtype(), queries.device());
+        StorageView standard_output(queries.dtype(), queries.device());
+        transpose_op(queries, standard_queries);
+        dot_product_attention(standard_queries,
+                              keys,
+                              values,
+                              values_lengths,
+                              relative_position_keys,
+                              relative_asymmetric_position_keys,
+                              relative_position_values,
+                              relative_attention_bias,
+                              relative_left_max_position,
+                              relative_right_max_position,
+                              maximum_relative_position,
+                              standard_output,
+                              attention,
+                              return_normalized_attention,
+                              queries_scale,
+                              is_decoder,
+                              with_cache,
+                              beam_size,
+                              alibi,
+                              position_bias,
+                              false);
+        transpose_op(standard_output, output);
+        return;
+      }
 
       std::unique_ptr<const StorageView> relative_positions;
       if (relative_position_keys || relative_position_values || relative_asymmetric_position_keys) {
@@ -213,23 +281,38 @@ namespace ctranslate2 {
                                        maximum_relative_position).to(queries.device()));
       }
 
-      const ops::MatMul keys_matmul(/*trans_a=*/false, /*trans_b=*/true, queries_scale);
-      keys_matmul(queries, keys, output);
-      if (relative_position_keys)
-        add_relative_representations(queries,
-                                     *relative_positions,
-                                     *relative_position_keys,
-                                     keys_matmul,
-                                     output);
+      // Keep alignment scores in FP32 until after softmax: low-precision rounding can
+      // turn large, distinct scores into equal probabilities.
+      const bool fp32_scores = attention && queries.device() == Device::CUDA
+        && (queries.dtype() == DataType::FLOAT16 || queries.dtype() == DataType::BFLOAT16);
+      StorageView float_scores(DataType::FLOAT32, queries.device());
+      StorageView& scores = fp32_scores ? float_scores : output;
+      {
+#ifdef CT2_WITH_CUDA
+        // Accumulate attention scores in FP32: the unscaled dot product can
+        // overflow FP16 even when the scaled score is representable.
+        const cuda::UseTrueFp16GemmInScope use_true_fp16_gemm(false);
+#endif
+        const ops::MatMul keys_matmul(/*trans_a=*/false, /*trans_b=*/true, queries_scale);
+        StorageView converted_queries, converted_keys, converted_rel_keys, converted_asym_keys;
+        const StorageView& score_queries = as_dtype(queries, scores.dtype(), converted_queries);
+        keys_matmul(score_queries, as_dtype(keys, scores.dtype(), converted_keys), scores);
+        if (relative_position_keys)
+          add_relative_representations(score_queries,
+                                       *relative_positions,
+                                       as_dtype(*relative_position_keys, scores.dtype(), converted_rel_keys),
+                                       keys_matmul,
+                                       scores);
 
-      if (relative_asymmetric_position_keys)
-        add_relative_representations(queries,
-                                     *relative_positions,
-                                     *relative_asymmetric_position_keys,
-                                     keys_matmul,
-                                     output);
+        if (relative_asymmetric_position_keys)
+          add_relative_representations(score_queries,
+                                       *relative_positions,
+                                       as_dtype(*relative_asymmetric_position_keys, scores.dtype(), converted_asym_keys),
+                                       keys_matmul,
+                                       scores);
+      }
       if (relative_attention_bias) {
-        StorageView local_position_bias(output.dtype(), output.device());
+        StorageView local_position_bias(scores.dtype(), scores.device());
 
         if (!position_bias)
           position_bias = &local_position_bias;
@@ -254,24 +337,31 @@ namespace ctranslate2 {
           position_bias_per_gpu = &position_bias_tmp;
         }
 
-        DEVICE_AND_TYPE_DISPATCH(output.device(), output.dtype(),
-                                 primitives<D>::add_batch_broadcast(position_bias_per_gpu->data<T>(),
-                                                                    output.data<T>(),
-                                                                    position_bias_per_gpu->size(),
-                                                                    output.size()));
+        StorageView converted_bias;
+        const StorageView& score_bias = as_dtype(*position_bias_per_gpu, scores.dtype(), converted_bias);
+        DEVICE_AND_TYPE_DISPATCH(scores.device(), scores.dtype(),
+                                 primitives<D>::add_batch_broadcast(score_bias.data<T>(),
+                                                                    scores.data<T>(),
+                                                                    score_bias.size(),
+                                                                    scores.size()));
       }
 
       if (alibi)
-        alibi->apply(output, queries_scale);
+        alibi->apply(scores, queries_scale);
 
-      StorageView attn(values.dtype(), values.device());
+      StorageView attn(scores.dtype(), scores.device());
       if (attention && !return_normalized_attention) {
-        ops::SoftMax()(output, values_lengths, attn);
-        save_attention(*attention, std::move(output), beam_size);
+        ops::SoftMax()(scores, values_lengths, attn);
+        if (fp32_scores)
+          scores = scores.to(values.dtype());
+        save_attention(*attention, std::move(scores), beam_size);
       } else {
-        attn = std::move(output);
+        attn = std::move(scores);
         ops::SoftMax()(attn, values_lengths, attn);
       }
+
+      if (fp32_scores)
+        attn = attn.to(values.dtype());
 
       const ops::MatMul values_matmul;
       values_matmul(attn, values, output);
@@ -379,7 +469,9 @@ namespace ctranslate2 {
         StorageView* cached_values,
         const Padder* queries_padder,
         const Padder* values_padder,
-        dim_t& beam_size) const {
+        dim_t& beam_size,
+        bool use_interleaved_beam_layout,
+        bool* interleaved_beam_layout) const {
 
       queries_proj = std::move(fused_proj);
 
@@ -436,7 +528,19 @@ namespace ctranslate2 {
       if (queries_proj.dim(1) == 1 && cached_keys)
         beam_size = queries_proj.dim(0) / cached_keys->dim(0);
 
-      split_heads(queries_proj, _num_heads, queries_padder, beam_size);
+      if (use_interleaved_beam_layout && beam_size > 1) {
+        // Keep the projection's natural [batch, beam, heads, depth] order.
+        // The fused attention kernel understands this layout, and its output
+        // can be flattened directly back to [batch * beam, 1, model_depth].
+        queries_proj.reshape({queries_proj.dim(0) / beam_size,
+                              beam_size,
+                              _num_heads,
+                              _d_head});
+        if (interleaved_beam_layout)
+          *interleaved_beam_layout = true;
+      } else {
+        split_heads(queries_proj, _num_heads, queries_padder, beam_size);
+      }
     }
 
     void MultiHeadAttention::operator()(const StorageView& queries,
@@ -468,14 +572,27 @@ namespace ctranslate2 {
       _linear[0](*q, fused_proj);
 
       dim_t beam_size = 1;
+      bool interleaved_beam_layout = false;
 
       bool prefilling = (_sliding_window > 0 && values_lengths);
 
       if (!_self_attention) {
 
+        const bool use_interleaved_beam_layout =
+          ops::FusedAttention().supports_interleaved_queries(device, dtype)
+                                      && !attention
+                                      && !queries_padder
+                                      && !_relative_position_keys
+                                      && !_relative_asymmetric_position_keys
+                                      && !_relative_position_values
+                                      && !_relative_attention_bias
+                                      && !_alibi;
+
         process_cross_attention(queries, values, fused_proj, queries_proj, keys_proj,
                                 values_proj, cached_keys, cached_values,
-                                queries_padder, values_padder, beam_size);
+                                queries_padder, values_padder, beam_size,
+                                use_interleaved_beam_layout,
+                                &interleaved_beam_layout);
       } else {
 
         if (_num_heads_kv < _num_heads) {// MQA or GQA: queries stay in merged time/head format
@@ -582,7 +699,8 @@ namespace ctranslate2 {
                             bool(cached_keys),
                             beam_size,
                             _alibi,
-                            position_bias);
+                            position_bias,
+                            interleaved_beam_layout);
 
       if (prefilling && cached_keys && cached_keys->shape()[2] > _sliding_window) {
         // set only last sliding_window tokens to cached_keys and cached_values after computing attention
@@ -598,10 +716,16 @@ namespace ctranslate2 {
         context.reshape(queries.shape());
         if (queries_padder)
           queries_padder->remove_padding(context);
+      } else if (interleaved_beam_layout) {
+        context.reshape(queries.shape());
       } else {
         combine_heads(context, _num_heads, queries_padder, beam_size);
       }
-      _linear.back()(context, output, _layer_norm ? &queries : nullptr);
+      const bool fuse_post_norm = _layer_norm && !_pre_norm && !_tensor_parallel;
+      if (fuse_post_norm)
+        _linear.back().forward_with_post_layer_norm(context, queries, *_layer_norm, output);
+      else
+        _linear.back()(context, output, _layer_norm ? &queries : nullptr);
 
       if (_tensor_parallel) {
         Shape shape = output.shape();
@@ -610,7 +734,7 @@ namespace ctranslate2 {
         ops_reduce_all(output, tmp);
         output = std::move(tmp);
       }
-      if (_layer_norm && !_pre_norm)
+      if (_layer_norm && !_pre_norm && !fuse_post_norm)
         (*_layer_norm)(output, output);
     }
 
@@ -695,13 +819,7 @@ namespace ctranslate2 {
         values_proj.shallow_copy(*cached_self_values);
       }
 
-      // Compute beam_size: queries batch = batch * beam_size; memory cache at batch granularity.
-      // During the first decoding step memory is not yet cached; use the live memory batch.
       const bool memory_already_cached = cached_memory_keys && !cached_memory_keys->empty();
-      const dim_t batch_size_no_beam = memory_already_cached
-                                          ? cached_memory_keys->dim(0)
-                                          : (memory ? memory->dim(0) : queries.dim(0));
-      const dim_t beam_size = queries.dim(0) / batch_size_no_beam;
 
       // Project encoder memory through memory_kv (no RoPE; k_norm only).
       // Memory K/V is stored at batch granularity (without beam expansion).
@@ -733,6 +851,10 @@ namespace ctranslate2 {
           *cached_memory_values = memory_values;
         }
       }
+
+      // Live memory may contain packed token rows. The projected keys have
+      // their padding restored and always retain the encoder batch dimension.
+      const dim_t beam_size = queries_proj.dim(0) / memory_keys.dim(0);
 
       // Expand memory K/V from [batch, heads, src_len, d] to [batch*beam, heads, src_len, d].
       if (beam_size > 1) {
@@ -789,9 +911,13 @@ namespace ctranslate2 {
       values_matmul(attn, merged_values, context);
 
       combine_heads(context, _num_heads, queries_padder, /*beam_size=*/1);
-      _linear.back()(context, output, _layer_norm ? &queries : nullptr);
+      const bool fuse_post_norm = _layer_norm && !_pre_norm;
+      if (fuse_post_norm)
+        _linear.back().forward_with_post_layer_norm(context, queries, *_layer_norm, output);
+      else
+        _linear.back()(context, output, _layer_norm ? &queries : nullptr);
 
-      if (_layer_norm && !_pre_norm)
+      if (_layer_norm && !_pre_norm && !fuse_post_norm)
         (*_layer_norm)(output, output);
     }
 
@@ -843,5 +969,6 @@ namespace ctranslate2 {
       if (padder)
         padder->remove_padding(x);
     }
+
   }
 }
